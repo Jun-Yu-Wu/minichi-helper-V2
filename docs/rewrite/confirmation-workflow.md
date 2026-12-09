@@ -1,12 +1,20 @@
 # Helper Rewrite Confirmation Workflow
 
-Last updated: 2026-08-12
+Last updated: 2026-12-09
 
 This document lists the product and implementation decisions that must be confirmed
 before or during the MINICHI helper rewrite. The source behavior is
 `latest-helper-operation-spec.md`.
 
 ## Confirmed Decisions
+
+### 2026-12-09: Unified gacha price table update
+
+The administrator publish form uses one suggested sale price table for gacha:
+JPY 200 -> TWD 80, 300 -> 105, 400 -> 120, 500 -> 150, and 600 -> 185.
+The administrator may edit the suggested TWD price. The mapping applies to
+gacha only; blind-box prices remain manually entered. Existing saved task and
+order prices are not backfilled.
 
 ### Round 29 confirmed on 2026-08-12: Dedicated gacha and blind-box purchase flow
 
@@ -25,9 +33,9 @@ following decisions are confirmed:
   only product name, product type, original JPY price, TWD price, and series
   reference photo; it never copies customer, task, result, or prior-order
   data.
-- Gacha pricing memory is separated from standard-product memory. The gacha
-  mapping is JPY 200 -> TWD 70, 300 -> 100, 400 -> 120, 500 -> 150, and
-  600 -> 170. The administrator may edit the TWD price after autofill. The
+- Gacha pricing memory is separated from standard-product memory. The current
+  gacha mapping is JPY 200 -> TWD 80, 300 -> 105, 400 -> 120, 500 -> 150, and
+  600 -> 185. The administrator may edit the TWD price after autofill. The
   mapping applies to gacha, not blind-box products.
 - A helper batch exposes the aggregate quantity, while customer tasks remain
   independent and are displayed anonymously as labels such as `任務 01` and

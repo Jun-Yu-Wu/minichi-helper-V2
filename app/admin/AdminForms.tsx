@@ -5,6 +5,7 @@ import { ChevronDown, ImageUp, PackagePlus, X } from "lucide-react";
 
 import {
   createHelperAction,
+  createHelperInvitationAction,
   createPurchaseTaskAction,
   createQuoteTaskAction,
   createRebuyTaskAction,
@@ -16,10 +17,46 @@ import {
 } from "../actions/admin";
 import { Button } from "../components/ui/button";
 import { PhotoFileInput } from "../components/PhotoFileInput";
+import { suggestedGachaSalePrice } from "../../src/domain/gacha-pricing";
 import { preparePhotoForUpload } from "../../src/lib/client-photo-upload";
 
 const initialState: AdminActionResult = {};
 const customerNicknameCache = new Map<string, string[]>();
+
+export function InviteHelperForm() {
+  const [state, action, pending] = useActionState(createHelperInvitationAction, initialState);
+  return (
+    <form action={action} className="grid gap-3 rounded-xl border bg-card p-4 shadow-sm">
+      <h2 className="text-lg font-semibold">邀請小幫手</h2>
+      <label className="grid gap-1">
+        <span>顯示名稱</span>
+        <input name="displayName" placeholder="例如：東京小幫手 A" required />
+      </label>
+      <label className="grid gap-1">
+        <span>登入 Email</span>
+        <input name="email" type="email" placeholder="helper@example.com" required />
+      </label>
+      <select name="compensationMode" defaultValue="hourly">
+        <option value="hourly">時薪</option>
+        <option value="fx_rate">匯率差</option>
+      </select>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <input name="hourlyRateTwd" inputMode="numeric" placeholder="時薪 TWD" />
+        <input name="helperFxRate" inputMode="decimal" placeholder="小幫手匯率" />
+      </div>
+      <input name="region" placeholder="地區，例如 Tokyo" />
+      <div className="grid gap-3 sm:grid-cols-3">
+        <input name="bankAccountName" placeholder="戶名" />
+        <input name="bankCode" placeholder="銀行代碼" />
+        <input name="bankAccountNumber" placeholder="帳號" />
+      </div>
+      <ActionMessage state={state} />
+      <Button disabled={pending} type="submit">
+        {pending ? "寄送中..." : "寄送邀請"}
+      </Button>
+    </form>
+  );
+}
 
 export function CreateHelperForm() {
   const [state, action, pending] = useActionState(createHelperAction, initialState);
@@ -785,14 +822,6 @@ type PurchaseProductSuggestion = {
 
 type PurchaseProductType = "standard" | "gacha" | "blind_box";
 
-const GACHA_PRICE_MAP: Record<string, string> = {
-  "200": "70",
-  "300": "100",
-  "400": "120",
-  "500": "150",
-  "600": "170",
-};
-
 type QuickPublishHistory = {
   createdAt?: string | null;
   id: string;
@@ -1174,8 +1203,11 @@ export function CreatePurchaseTaskForm({
                 if (nextType === "blind_box") {
                   setPriceSource("manual");
                 } else if (priceSource === "auto") {
-                  const mapped = GACHA_PRICE_MAP[originalPriceJpy];
-                  if (mapped) setSalePriceTwd(mapped);
+                  const mapped = suggestedGachaSalePrice({
+                    originalPriceJpy,
+                    productType: nextType,
+                  });
+                  if (mapped !== null) setSalePriceTwd(String(mapped));
                 }
               }}
             >
@@ -1207,8 +1239,11 @@ export function CreatePurchaseTaskForm({
               const nextPrice = event.currentTarget.value;
               setOriginalPriceJpy(nextPrice);
               if (mode === "gacha" && productType === "gacha" && priceSource === "auto") {
-                const mapped = GACHA_PRICE_MAP[nextPrice];
-                if (mapped) setSalePriceTwd(mapped);
+                const mapped = suggestedGachaSalePrice({
+                  originalPriceJpy: nextPrice,
+                  productType,
+                });
+                if (mapped !== null) setSalePriceTwd(String(mapped));
               }
             }}
           />
@@ -1339,6 +1374,7 @@ export function QuickPublishPurchaseForm({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [appliedHistoryId, setAppliedHistoryId] = useState("");
+  const [priceSource, setPriceSource] = useState<"auto" | "manual" | "memory">("auto");
   const canPublish = ["replied", "converted_to_purchase"].includes(photo.reply_status);
   const purchaseTaskCount = Math.max(Number(photo.purchase_task_count || 0), photo.reply_status === "converted_to_purchase" ? 1 : 0);
   const hasPublished = purchaseTaskCount > 0;
@@ -1387,6 +1423,7 @@ export function QuickPublishPurchaseForm({
     setQuantity(item.quantity == null ? "1" : String(item.quantity));
     setOriginalPriceJpy(item.originalPriceJpy == null ? "" : String(item.originalPriceJpy));
     setSalePriceTwd(item.salePriceTwd == null ? "" : String(item.salePriceTwd));
+    setPriceSource("memory");
     setRequiresFaceCheck(Boolean(item.requiresFaceCheck));
     setNote(item.note || "");
     setAppliedHistoryId(item.id);
@@ -1396,6 +1433,33 @@ export function QuickPublishPurchaseForm({
   function retryHistory() {
     setHistoryLoaded(false);
     setHistoryError("");
+  }
+
+  function handleProductTypeChange(nextType: PurchaseProductType) {
+    setProductType(nextType);
+    if (nextType === "gacha" && priceSource === "auto") {
+      const mapped = suggestedGachaSalePrice({
+        originalPriceJpy,
+        productType: nextType,
+      });
+      if (mapped !== null) setSalePriceTwd(String(mapped));
+    }
+  }
+
+  function handleOriginalPriceChange(nextPrice: string) {
+    setOriginalPriceJpy(nextPrice);
+    if (productType === "gacha" && priceSource === "auto") {
+      const mapped = suggestedGachaSalePrice({
+        originalPriceJpy: nextPrice,
+        productType,
+      });
+      if (mapped !== null) setSalePriceTwd(String(mapped));
+    }
+  }
+
+  function handleSalePriceChange(nextPrice: string) {
+    setSalePriceTwd(nextPrice);
+    setPriceSource("manual");
   }
 
   const visibleHistory = historyExpanded ? history : history.slice(0, 1);
@@ -1501,7 +1565,7 @@ export function QuickPublishPurchaseForm({
             name="productType"
             value={productType}
             disabled={!canPublish || pending}
-            onChange={(event) => setProductType(event.currentTarget.value as PurchaseProductType)}
+            onChange={(event) => handleProductTypeChange(event.currentTarget.value as PurchaseProductType)}
           >
             <option value="standard">一般商品</option>
             <option value="gacha">扭蛋</option>
@@ -1516,9 +1580,9 @@ export function QuickPublishPurchaseForm({
           placeholder="原價 JPY"
           value={originalPriceJpy}
           disabled={!canPublish || pending}
-          onChange={(event) => setOriginalPriceJpy(event.currentTarget.value)}
+          onChange={(event) => handleOriginalPriceChange(event.currentTarget.value)}
         />
-        <input name="salePriceTwd" inputMode="numeric" min="0" placeholder="售價 TWD" required value={salePriceTwd} disabled={!canPublish || pending} onChange={(event) => setSalePriceTwd(event.currentTarget.value)} />
+        <input name="salePriceTwd" inputMode="numeric" min="0" placeholder="售價 TWD" required value={salePriceTwd} disabled={!canPublish || pending} onChange={(event) => handleSalePriceChange(event.currentTarget.value)} />
       </div>
       <label className="flex items-center gap-2 text-sm">
         <input name="requiresFaceCheck" type="checkbox" checked={requiresFaceCheck} disabled={!canPublish || pending} onChange={(event) => setRequiresFaceCheck(event.currentTarget.checked)} />

@@ -5,8 +5,9 @@ import { revalidatePath } from "next/cache";
 import adminAuthorization from "../../src/server/admin-authorization";
 import database from "../../src/server/database";
 import service from "../../src/server/helper-app-service";
+import helperInvitations from "../../src/server/helper-invitations";
 import { createR2ObjectStore } from "../../src/server/r2-object-store";
-import { createServerSupabaseClient } from "../../src/server/supabase";
+import { createPrivilegedSupabaseClient, createServerSupabaseClient } from "../../src/server/supabase";
 
 export type AdminActionResult = {
   approvalRevoked?: boolean;
@@ -52,6 +53,59 @@ export async function createHelperAction(
       helperFxRate: formText(formData, "helperFxRate"),
       hourlyRateTwd: formText(formData, "hourlyRateTwd"),
       region: formText(formData, "region"),
+    });
+    revalidatePath("/admin");
+    return { ok: true };
+  } catch (error) {
+    return actionError(error);
+  }
+}
+
+export async function createHelperInvitationAction(
+  _previousState: AdminActionResult,
+  formData: FormData,
+): Promise<AdminActionResult> {
+  try {
+    await requireAdmin();
+    const supabase = createPrivilegedSupabaseClient();
+    await helperInvitations.createHelperInvitation({
+      authAdmin: supabase.auth.admin,
+      database: database.getDatabasePool(),
+      input: {
+        bankAccountName: formText(formData, "bankAccountName"),
+        bankAccountNumber: formText(formData, "bankAccountNumber"),
+        bankCode: formText(formData, "bankCode"),
+        compensationMode: formText(formData, "compensationMode") || "hourly",
+        displayName: formText(formData, "displayName"),
+        email: formText(formData, "email"),
+        helperFxRate: formText(formData, "helperFxRate"),
+        hourlyRateTwd: formText(formData, "hourlyRateTwd"),
+        region: formText(formData, "region"),
+      },
+    });
+    revalidatePath("/admin");
+    return { ok: true };
+  } catch (error) {
+    return actionError(error);
+  }
+}
+
+export async function resendHelperInvitationAction(formData: FormData): Promise<AdminActionResult> {
+  try {
+    await requireAdmin();
+    const result = await database.getDatabasePool().query(
+      `select *
+       from helper_app.helper_profiles
+       where id = $1 and is_active = true
+       limit 1`,
+      [formText(formData, "helperId")],
+    );
+    const helper = result.rows[0];
+    if (!helper) throw new Error("找不到啟用中的小幫手資料。");
+    const supabase = createPrivilegedSupabaseClient();
+    await helperInvitations.resendHelperInvitation({
+      authAdmin: supabase.auth.admin,
+      helper,
     });
     revalidatePath("/admin");
     return { ok: true };

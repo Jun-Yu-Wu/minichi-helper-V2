@@ -28,6 +28,7 @@ import {
   prepareStagingReviewAction,
   rebuildEndedTripSettlementAction,
   rejectStagingMergeJobAction,
+  resendHelperInvitationAction,
   resumeTripConnectionAction,
   reviewFaceCheckPurchaseAction,
   setReviewedStagingOrderSelectionAction,
@@ -52,6 +53,7 @@ import service from "../../src/server/helper-app-service";
 import { createR2ObjectStore } from "../../src/server/r2-object-store";
 import {
   CreateHelperForm,
+  InviteHelperForm,
   CreateRebuyTaskForm,
   CreateTripForm,
   EditHelperForm,
@@ -1593,7 +1595,10 @@ function CreateManagementPanel({ activeHelpers }: { activeHelpers: any[] }) {
       />
       <div className="grid gap-4 xl:grid-cols-2">
         <CreateTripForm helpers={activeHelpers} />
-        <CreateHelperForm />
+        <div className="grid content-start gap-4">
+          <InviteHelperForm />
+          <CreateHelperForm />
+        </div>
       </div>
     </section>
   );
@@ -1699,6 +1704,17 @@ function HelperProfileCard({ helper }: { helper: any }) {
           <div className="rounded-lg border bg-background p-3" key={field.label}>
             <dt className="text-sm font-semibold">{field.label}</dt>
             <dd className="mt-1 break-words text-sm">{String(field.value)}</dd>
+            {field.label === "Auth user id" && helper.is_active && helper.auth_user_id ? (
+              <div className="mt-3">
+                <ActionButtonForm
+                  action={resendHelperInvitationAction}
+                  fields={[{ name: "helperId", value: helper.id }]}
+                  label="重新寄送邀請"
+                  pendingLabel="寄送中..."
+                  variant="outline"
+                />
+              </div>
+            ) : null}
             <p className="mt-2 text-xs leading-5 text-muted-foreground">{field.note}</p>
           </div>
         ))}

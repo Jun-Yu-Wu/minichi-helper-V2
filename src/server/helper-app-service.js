@@ -8003,6 +8003,7 @@ module.exports = {
   groupTripsByLocalDate,
   groupPurchaseTasksForHelper,
   isHelperAppServiceError,
+  normalizeHelperInput,
   listPurchaseTasks,
   listHelperPurchaseBatches,
   listPurchaseProductSuggestions,

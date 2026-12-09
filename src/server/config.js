@@ -73,6 +73,27 @@ function authServerConfig() {
   };
 }
 
+function helperAppUrl() {
+  const value = requiredEnv("MINICHI_HELPER_APP_URL").replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("MINICHI_HELPER_APP_URL must be an absolute HTTP(S) URL.");
+  }
+  if (!(["http:", "https:"].includes(parsed.protocol)) || parsed.username || parsed.password) {
+    throw new Error("MINICHI_HELPER_APP_URL must be an absolute HTTP(S) URL.");
+  }
+  if (process.env.NODE_ENV === "production" && parsed.protocol !== "https:") {
+    throw new Error("MINICHI_HELPER_APP_URL must use HTTPS in production.");
+  }
+  return value;
+}
+
+function helperInviteRedirectTo() {
+  return `${helperAppUrl()}/auth/set-password`;
+}
+
 function optionalEnv(name, fallback = "") {
   const value = String(process.env[name] || "").trim();
   return value || fallback;
@@ -126,6 +147,8 @@ module.exports = {
   adminEmails,
   authServerConfig,
   databaseConfig,
+  helperAppUrl,
+  helperInviteRedirectTo,
   r2Config,
   uploadConfig,
 };

@@ -1,6 +1,6 @@
 # Latest Helper Operation Spec
 
-Last updated: 2026-08-11
+Last updated: 2026-12-09
 
 This document is the authoritative product behavior source for the MINICHI helper
 rewrite. It supersedes older helper-operation descriptions when behavior differs.
@@ -876,11 +876,12 @@ anonymous label such as `任務 01`.
 
 The administrator publish form is a dedicated entry under the third publishing
 step. Standard publishing stays fixed to `standard`. Gacha price memory maps
-JPY 200/300/400/500/600 to TWD 70/100/120/150/170 and remains separate from
+JPY 200/300/400/500/600 to TWD 80/105/120/150/185 and remains separate from
 standard and blind-box memory; the administrator can edit the resulting TWD
-price. Product-card reuse may search the current trip and administrator gacha
-templates, but copies only product name, type, JPY, TWD, and one primary series
-reference photo. Other source photos remain retained evidence.
+price. Existing saved task and order prices are not backfilled. Product-card
+reuse may search the current trip and administrator gacha templates, but copies
+only product name, type, JPY, TWD, and one primary series reference photo. Other
+source photos remain retained evidence.
 
 The helper first enters actual purchased quantity. The UI then creates exactly
 that many result rows. Each row accepts text or at most one result photo, with a
