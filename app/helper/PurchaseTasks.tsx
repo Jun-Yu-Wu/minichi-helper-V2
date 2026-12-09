@@ -814,29 +814,27 @@ function GachaPurchaseResponseForm({
   function addPhoto(index: number, fileList: FileList | null) {
     const file = fileList?.[0];
     if (!file || !file.type.startsWith("image/")) return;
+    const photo: GachaReportPhoto = {
+      byteSize: file.size,
+      clientPhotoId: createClientId("gacha-result"),
+      contentType: file.type || "image/jpeg",
+      file,
+      objectUrl: URL.createObjectURL(file),
+      originalFilename: file.name || "gacha-result.jpg",
+      status: "selected",
+    };
     setRows((current) => {
       const next = [...current];
       const previous = next[index]?.photo;
       if (previous?.file) URL.revokeObjectURL(previous.objectUrl);
       next[index] = {
         ...(next[index] || makeRow(index)),
-        photo: {
-          byteSize: file.size,
-          clientPhotoId: createClientId("gacha-result"),
-          contentType: file.type || "image/jpeg",
-          file,
-          objectUrl: URL.createObjectURL(file),
-          originalFilename: file.name || "gacha-result.jpg",
-          status: "selected",
-        },
+        photo,
         reuseFirstPhoto: false,
       };
       return next;
     });
-    window.setTimeout(() => {
-      const photo = rowsRef.current[index]?.photo;
-      if (photo) void uploadPhoto(index, photo).catch(() => undefined);
-    }, 0);
+    void uploadPhoto(index, photo).catch(() => undefined);
   }
 
   async function uploadPhoto(index: number, photo: GachaReportPhoto): Promise<GachaReportPhoto> {

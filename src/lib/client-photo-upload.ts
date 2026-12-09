@@ -12,36 +12,48 @@ export async function preparePhotoForUpload(file: File): Promise<File> {
     return file;
   }
 
+  let bitmap: ImageBitmap | HTMLImageElement | undefined;
   try {
-    const bitmap = await decodeImage(file);
-    const scale = Math.min(1, MAX_UPLOAD_DIMENSION / Math.max(bitmap.width, bitmap.height));
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    if (scale === 1 && file.size <= COMPRESS_THRESHOLD_BYTES) {
-      closeBitmap(bitmap);
-      return file;
-    }
+    try {
+      bitmap = await decodeImage(file);
+      const scale = Math.min(1, MAX_UPLOAD_DIMENSION / Math.max(bitmap.width, bitmap.height));
+      const width = Math.max(1, Math.round(bitmap.width * scale));
+      const height = Math.max(1, Math.round(bitmap.height * scale));
+      if (scale === 1 && file.size <= COMPRESS_THRESHOLD_BYTES) return file;
 
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext("2d");
-    if (!context) {
-      closeBitmap(bitmap);
-      return file;
-    }
-    context.drawImage(bitmap as CanvasImageSource, 0, 0, width, height);
-    closeBitmap(bitmap);
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY),
-    );
-    if (!blob || blob.size >= file.size) return file;
+      const canvas = document.createElement("canvas");
+      try {
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext("2d");
+        if (!context) return file;
+        try {
+          context.drawImage(bitmap as CanvasImageSource, 0, 0, width, height);
+        } finally {
+          const decodedBitmap = bitmap;
+          bitmap = undefined;
+          if (decodedBitmap) closeBitmap(decodedBitmap);
+        }
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY),
+        );
+        if (!blob || blob.size >= file.size) return file;
 
-    const filename = file.name.replace(/\.[^.]+$/, "") || "photo";
-    return new File([blob], `${filename}.jpg`, {
-      lastModified: file.lastModified,
-      type: "image/jpeg",
-    });
+        const filename = file.name.replace(/\.[^.]+$/, "") || "photo";
+        return new File([blob], `${filename}.jpg`, {
+          lastModified: file.lastModified,
+          type: "image/jpeg",
+        });
+      } finally {
+        try {
+          canvas.width = 0;
+        } finally {
+          canvas.height = 0;
+        }
+      }
+    } finally {
+      if (bitmap) closeBitmap(bitmap);
+    }
   } catch {
     return file;
   }
