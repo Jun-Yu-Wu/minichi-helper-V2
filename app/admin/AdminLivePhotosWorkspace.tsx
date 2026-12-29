@@ -1,15 +1,18 @@
 "use client";
 
-import { Check, Maximize2, RefreshCw, Share2 } from "lucide-react";
+import { Check, Flag, Maximize2, RefreshCw, Share2 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 
 import { Button } from "../components/ui/button";
 import { PhotoLightbox } from "../components/PhotoAnnotationEditor";
 import { RetryableError } from "../components/RetryableState";
 import { cn } from "../../src/lib/utils";
 import { useStaleResource } from "../../src/lib/client-resource-cache";
+import { createLongPressController } from "../../src/lib/admin-live-return-press.js";
 import { useAdminLiveTrips, type AdminLiveTrip } from "./useAdminLiveTrips";
+import { NewPill, useAdminLiveUnreadCounts } from "./LiveReturnMarks";
 
 type Trip = AdminLiveTrip;
 
@@ -25,11 +28,20 @@ type SitePhotoBatchSummary = {
   batch_number?: number;
   created_at: string;
   id: string;
+  is_flagged?: boolean;
+  is_unread?: boolean;
   note?: string | null;
   photo_count: number;
+  admin_state_updated_at?: string | null;
 };
 
 type SitePhotoBatch = SitePhotoBatchSummary & { photos: SitePhoto[] };
+type BatchStateOverride = {
+  is_flagged?: boolean;
+  flagUpdatedAt?: string | null;
+  is_unread?: boolean;
+  unreadUpdatedAt?: string | null;
+};
 
 export function AdminLivePhotosWorkspace({
   initialTripId,
@@ -44,6 +56,11 @@ export function AdminLivePhotosWorkspace({
   const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<string>>(new Set());
   const [previewPhoto, setPreviewPhoto] = useState<SitePhoto | null>(null);
   const [message, setMessage] = useState("");
+  const [batchStateOverrides, setBatchStateOverrides] = useState<Map<string, BatchStateOverride>>(
+    () => new Map(),
+  );
+  const viewRequests = useRef(new Set<string>());
+  const unreadCounts = useAdminLiveUnreadCounts(selectedTripId);
 
   const loadBatchSummaries = useCallback(async (signal: AbortSignal) => {
     const response = await fetch(
@@ -58,6 +75,7 @@ export function AdminLivePhotosWorkspace({
     enabled: Boolean(selectedTripId),
     fetcher: loadBatchSummaries,
     key: `admin:live-photo-batches:${selectedTripId || "none"}`,
+    protectLocalWrites: true,
     refreshIntervalMs: 8_000,
     staleTimeMs: 5_000,
   });
@@ -78,7 +96,33 @@ export function AdminLivePhotosWorkspace({
     staleTimeMs: 30_000,
   });
 
-  const batches = batchList.data || [];
+  const serverBatches = batchList.data || [];
+  const batches = useMemo(
+    () => serverBatches.map((batch) => {
+      const override = batchStateOverrides.get(batch.id);
+      if (!override) return batch;
+      const unreadConfirmed = hasReachedStateVersion(batch.admin_state_updated_at, override.unreadUpdatedAt);
+      const flagConfirmed = hasReachedStateVersion(batch.admin_state_updated_at, override.flagUpdatedAt);
+      return {
+        ...batch,
+        is_unread: override.is_unread !== undefined && !unreadConfirmed
+          ? override.is_unread
+          : batch.is_unread,
+        is_flagged: override.is_flagged !== undefined && !flagConfirmed
+          ? override.is_flagged
+          : batch.is_flagged,
+      };
+    }),
+    [batchStateOverrides, serverBatches],
+  );
+  const unreadBatches = useMemo(
+    () => batches.filter((batch) => batch.is_unread).sort(sortNewestBatches),
+    [batches],
+  );
+  const seenBatches = useMemo(
+    () => batches.filter((batch) => !batch.is_unread).sort(sortNewestBatches),
+    [batches],
+  );
   const activeBatch = batchDetail.data;
   const allPhotos = activeBatch?.photos || [];
   const selectedPhotos = useMemo(
@@ -88,11 +132,141 @@ export function AdminLivePhotosWorkspace({
   const batchNames = useMemo(() => buildBatchNames(batches), [batches]);
   const loadError = batchList.error || batchDetail.error || tripsError;
 
+  useEffect(() => {
+    if (!serverBatches.length) return;
+    setBatchStateOverrides((current) => {
+      let next: Map<string, BatchStateOverride> | null = null;
+      for (const batch of serverBatches) {
+        const override = current.get(batch.id);
+        if (!override || !batch.admin_state_updated_at) continue;
+        const cleared: BatchStateOverride = { ...override };
+        if (hasReachedStateVersion(batch.admin_state_updated_at, override.unreadUpdatedAt)) {
+          delete cleared.is_unread;
+          delete cleared.unreadUpdatedAt;
+        }
+        if (hasReachedStateVersion(batch.admin_state_updated_at, override.flagUpdatedAt)) {
+          delete cleared.is_flagged;
+          delete cleared.flagUpdatedAt;
+        }
+        if (cleared.is_unread === undefined && cleared.is_flagged === undefined) {
+          next ??= new Map(current);
+          next.delete(batch.id);
+        } else if (cleared !== override && (
+          cleared.is_unread !== override.is_unread || cleared.is_flagged !== override.is_flagged
+        )) {
+          next ??= new Map(current);
+          next.set(batch.id, cleared);
+        }
+      }
+      return next || current;
+    });
+  }, [serverBatches]);
+
+  useEffect(() => {
+    if (!selectedBatchId || activeBatch?.id !== selectedBatchId) return;
+    const batch = batches.find((item) => item.id === selectedBatchId);
+    const requestKey = `${selectedTripId}:${selectedBatchId}`;
+    if (!batch?.is_unread || viewRequests.current.has(requestKey)) return;
+    viewRequests.current.add(requestKey);
+    updateBatchOverride(selectedBatchId, { is_unread: false, unreadUpdatedAt: null });
+    void (async () => {
+      try {
+        const response = await fetch(
+          `/api/admin/live/site-photo-batches/${encodeURIComponent(selectedBatchId)}/viewed?tripId=${encodeURIComponent(selectedTripId)}`,
+          { method: "POST" },
+        );
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "標記新照片失敗。");
+        updateBatchOverride(selectedBatchId, {
+          is_unread: false,
+          unreadUpdatedAt: body.state?.admin_state_updated_at || null,
+        });
+        batchList.setData((current = []) => current.map((batch) => (
+          batch.id === selectedBatchId
+            ? {
+                ...batch,
+                is_unread: false,
+                ...(body.state?.admin_state_updated_at
+                  ? { admin_state_updated_at: body.state.admin_state_updated_at }
+                  : {}),
+              }
+            : batch
+        )));
+        await unreadCounts.refresh();
+      } catch {
+        clearBatchOverride(selectedBatchId, "is_unread");
+        setMessage("照片已載入；新回傳仍會保留在未讀區。稍後可再試。");
+      }
+    })();
+  }, [activeBatch?.id, batches, selectedBatchId, selectedTripId, unreadCounts.refresh]);
+
+  function updateBatchOverride(batchId: string, patch: BatchStateOverride) {
+    setBatchStateOverrides((current) => {
+      const next = new Map(current);
+      next.set(batchId, { ...next.get(batchId), ...patch });
+      return next;
+    });
+  }
+
+  function clearBatchOverride(batchId: string, field: "is_flagged" | "is_unread") {
+    setBatchStateOverrides((current) => {
+      const existing = current.get(batchId);
+      if (!existing) return current;
+      const next = new Map(current);
+      const cleared = { ...existing };
+      delete cleared[field];
+      delete cleared[field === "is_unread" ? "unreadUpdatedAt" : "flagUpdatedAt"];
+      if (cleared.is_flagged === undefined && cleared.is_unread === undefined) next.delete(batchId);
+      else next.set(batchId, cleared);
+      return next;
+    });
+  }
+
+  function toggleBatchFlag(batch: SitePhotoBatchSummary) {
+    const flagged = !batch.is_flagged;
+    updateBatchOverride(batch.id, { is_flagged: flagged, flagUpdatedAt: null });
+    void (async () => {
+      try {
+        const response = await fetch(
+          `/api/admin/live/site-photo-batches/${encodeURIComponent(batch.id)}/flag?tripId=${encodeURIComponent(selectedTripId)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ flagged }),
+          },
+        );
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "旗標更新失敗。");
+        updateBatchOverride(batch.id, {
+          is_flagged: body.state?.is_flagged === true,
+          flagUpdatedAt: body.state?.admin_state_updated_at || null,
+        });
+        batchList.setData((current = []) => current.map((item) => (
+          item.id === batch.id
+            ? {
+                ...item,
+                is_flagged: body.state?.is_flagged === true,
+                ...(body.state?.admin_state_updated_at
+                  ? { admin_state_updated_at: body.state.admin_state_updated_at }
+                  : {}),
+              }
+            : item
+        )));
+        void batchList.refresh();
+      } catch (error) {
+        clearBatchOverride(batch.id, "is_flagged");
+        setMessage(error instanceof Error ? error.message : "旗標更新失敗，請再試一次。");
+      }
+    })();
+  }
+
   function selectTrip(tripId: string) {
     setSelectedTripId(tripId);
     setSelectedBatchId("");
     setSelectedPhotoIds(new Set());
     setPreviewPhoto(null);
+    setBatchStateOverrides(new Map());
+    viewRequests.current.clear();
     const url = new URL(window.location.href);
     url.searchParams.set("view", "live");
     url.searchParams.set("liveTripId", tripId);
@@ -101,6 +275,9 @@ export function AdminLivePhotosWorkspace({
   }
 
   function selectBatch(batchId: string) {
+    if (!batchId && selectedBatchId) {
+      viewRequests.current.delete(`${selectedTripId}:${selectedBatchId}`);
+    }
     setSelectedBatchId(batchId);
     setSelectedPhotoIds(new Set());
     setPreviewPhoto(null);
@@ -198,8 +375,8 @@ export function AdminLivePhotosWorkspace({
 
       {selectedTripId ? (
         <nav aria-label="即時回傳工作區" className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-          <Button type="button">現場照片</Button>
-          <Button asChild variant="outline"><Link href={`/admin?view=live&liveTripId=${encodeURIComponent(selectedTripId)}&liveSection=quote`}>詢價回覆</Link></Button>
+          <Button type="button">現場照片<NewPill count={unreadCounts.data.photos} inverted /></Button>
+          <Button asChild variant="outline"><Link href={`/admin?view=live&liveTripId=${encodeURIComponent(selectedTripId)}&liveSection=quote`}>詢價回覆<NewPill count={unreadCounts.data.quote} /></Link></Button>
           <Button asChild variant="outline"><Link href={`/admin?view=live&liveTripId=${encodeURIComponent(selectedTripId)}&liveSection=purchase`}>採買任務</Link></Button>
           <Button asChild variant="outline"><Link href={`/admin?view=live&liveTripId=${encodeURIComponent(selectedTripId)}&liveSection=staging`}>暫存訂單</Link></Button>
         </nav>
@@ -257,14 +434,37 @@ export function AdminLivePhotosWorkspace({
         ) : batchList.isLoading && !batches.length ? (
           <div className="grid gap-3">{Array.from({ length: 3 }).map((_, index) => <div className="h-20 animate-pulse rounded-lg border bg-muted" key={index} />)}</div>
         ) : batches.length ? (
-          <div className="grid gap-2">
-            <h4 className="font-semibold">照片批次</h4>
-            {batches.map((batch) => (
-              <button className="flex items-center justify-between gap-3 rounded-lg border bg-card p-3 text-left transition hover:border-primary/50" key={batch.id} onClick={() => selectBatch(batch.id)} type="button">
-                <span className="min-w-0"><span className="block truncate font-semibold">{batchNames.get(batch.id) || batch.note || "照片批次"}</span><span className="mt-1 block text-xs text-muted-foreground">{formatBatchTime(batch.created_at)}</span></span>
-                <span className="shrink-0 text-sm text-muted-foreground">{batch.photo_count} 張照片</span>
-              </button>
-            ))}
+          <div className="grid gap-5">
+            {unreadBatches.length ? (
+              <div className="grid gap-2">
+                <h4 className="font-semibold">新回傳</h4>
+                {unreadBatches.map((batch) => (
+                  <LivePhotoBatchCard
+                    batch={batch}
+                    flagged={batch.is_flagged === true}
+                    key={batch.id}
+                    label={batchNames.get(batch.id) || batch.note || "照片批次"}
+                    onFlag={() => toggleBatchFlag(batch)}
+                    onOpen={() => selectBatch(batch.id)}
+                  />
+                ))}
+              </div>
+            ) : null}
+            {seenBatches.length ? (
+              <div className="grid gap-2">
+                <h4 className="font-semibold">照片批次</h4>
+                {seenBatches.map((batch) => (
+                  <LivePhotoBatchCard
+                    batch={batch}
+                    flagged={batch.is_flagged === true}
+                    key={batch.id}
+                    label={batchNames.get(batch.id) || batch.note || "照片批次"}
+                    onFlag={() => toggleBatchFlag(batch)}
+                    onOpen={() => selectBatch(batch.id)}
+                  />
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : (
           <div className="rounded-lg border border-dashed bg-card p-4 text-sm text-muted-foreground">尚未收到現場照片。</div>
@@ -298,4 +498,112 @@ function chineseBatchNumber(value: number) {
 
 function formatBatchTime(value: string) {
   return new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+}
+
+function sortNewestBatches(left: SitePhotoBatchSummary, right: SitePhotoBatchSummary) {
+  return right.created_at.localeCompare(left.created_at) || right.id.localeCompare(left.id);
+}
+
+function hasReachedStateVersion(stateVersion?: string | null, targetVersion?: string | null) {
+  return Boolean(stateVersion && targetVersion && stateVersion >= targetVersion);
+}
+
+function LivePhotoBatchCard({
+  batch,
+  flagged,
+  label,
+  onFlag,
+  onOpen,
+}: {
+  batch: SitePhotoBatchSummary;
+  flagged: boolean;
+  label: string;
+  onFlag: () => void;
+  onOpen: () => void;
+}) {
+  const onFlagRef = useRef(onFlag);
+  onFlagRef.current = onFlag;
+  const pressRef = useRef<ReturnType<typeof createLongPressController> | null>(null);
+  const scrollCancelRef = useRef<(() => void) | null>(null);
+  if (!pressRef.current) {
+    pressRef.current = createLongPressController({ onLongPress: () => onFlagRef.current() });
+  }
+  const press = pressRef.current;
+
+  function stopScrollTracking() {
+    if (!scrollCancelRef.current) return;
+    window.removeEventListener("scroll", scrollCancelRef.current, true);
+    scrollCancelRef.current = null;
+  }
+
+  useEffect(() => () => {
+    press.cancel();
+    stopScrollTracking();
+  }, [press]);
+
+  function onPointerDown(event: ReactPointerEvent<HTMLButtonElement>) {
+    stopScrollTracking();
+    press.pointerDown(event.nativeEvent);
+    if (!press.isActive()) return;
+    const cancelOnScroll = () => {
+      press.cancel();
+      stopScrollTracking();
+    };
+    scrollCancelRef.current = cancelOnScroll;
+    window.addEventListener("scroll", cancelOnScroll, true);
+  }
+
+  function onPointerEnd(
+    action: "pointerCancel" | "pointerLeave" | "pointerUp",
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) {
+    press[action](event.nativeEvent);
+    stopScrollTracking();
+  }
+
+  return (
+    <button
+      className={cn(
+        "flex touch-pan-y select-none items-center justify-between gap-3 rounded-lg border bg-card p-3 text-left transition [-webkit-touch-callout:none]",
+        batch.is_unread ? "border-primary ring-1 ring-primary" : "hover:border-primary/50",
+      )}
+      key={batch.id}
+      onClick={(event) => {
+        if (press.shouldSwallowClick(event.detail)) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        onOpen();
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        press.contextMenu();
+      }}
+      onPointerCancel={(event) => onPointerEnd("pointerCancel", event)}
+      onPointerDown={onPointerDown}
+      onPointerLeave={(event) => onPointerEnd("pointerLeave", event)}
+      onPointerMove={(event) => press.pointerMove(event.nativeEvent)}
+      onPointerUp={(event) => onPointerEnd("pointerUp", event)}
+      onScrollCapture={() => {
+        press.cancel();
+        stopScrollTracking();
+      }}
+      type="button"
+    >
+      <span className="min-w-0">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate font-semibold">{label}</span>
+          {flagged ? <Flag aria-hidden="true" className="size-4 shrink-0 fill-amber-400 text-amber-700" /> : null}
+          <span className="sr-only">{flagged ? "已加旗標" : "未加旗標"}</span>
+        </span>
+        <span className="mt-1 block text-xs text-muted-foreground">{formatBatchTime(batch.created_at)}</span>
+      </span>
+      {batch.is_unread ? (
+        <NewPill label={`${batch.photo_count} 張新照片`} />
+      ) : (
+        <span className="shrink-0 text-sm text-muted-foreground">{batch.photo_count} 張照片</span>
+      )}
+    </button>
+  );
 }

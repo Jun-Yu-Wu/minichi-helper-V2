@@ -18,6 +18,7 @@ export async function GET(request: Request) {
   }
 
   const batches = await (service as any).listSitePhotoBatches(database.getDatabasePool(), {
+    includeAdminState: true,
     includePhotos: false,
     tripIds: [tripId],
   });

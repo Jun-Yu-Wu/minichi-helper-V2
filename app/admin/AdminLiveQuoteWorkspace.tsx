@@ -2,7 +2,7 @@
 
 import { Check, ChevronLeft, ChevronRight, Pencil, RefreshCw, Share2 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "../components/ui/button";
 import { PhotoLightbox } from "../components/PhotoAnnotationEditor";
@@ -11,6 +11,7 @@ import { StatusBadge } from "../components/OperationsUi";
 import { RetryableError } from "../components/RetryableState";
 import { cn } from "../../src/lib/utils";
 import { useStaleResource } from "../../src/lib/client-resource-cache";
+import { NewPill, useAdminLiveUnreadCounts } from "./LiveReturnMarks";
 import { QuickPublishPurchaseForm } from "./AdminForms";
 import { useAdminLiveTrips, type AdminLiveTrip } from "./useAdminLiveTrips";
 
@@ -22,10 +23,13 @@ type QuoteTaskSummary = {
   helper_display_name?: string | null;
   id: string;
   instruction?: string | null;
+  latest_reply_at?: string | null;
   needs_review_count: number;
   photo_count: number;
   product_name?: string | null;
   replied_photo_count: number;
+  unread_reply_ids?: string[];
+  unread_reply_count: number;
   status: string;
   task_type: string;
   trip_id: string;
@@ -55,6 +59,16 @@ export function AdminLiveQuoteWorkspace({
   const [loadError, setLoadError] = useState("");
   const [detailRefreshNonce, setDetailRefreshNonce] = useState(0);
   const [selectedSharePhotoIds, setSelectedSharePhotoIds] = useState<Set<string>>(new Set());
+  const [newReplyPhotoIds, setNewReplyPhotoIds] = useState<Set<string>>(new Set());
+  const [markedReplyIds, setMarkedReplyIds] = useState<Set<string>>(() => new Set());
+  const activeTaskRef = useRef<any | null>(null);
+  const photoIndexRef = useRef(photoIndex);
+  const visitTaskIdRef = useRef("");
+  const visitNewPhotoIdsRef = useRef(new Set<string>());
+  const markRequests = useRef(new Set<string>());
+  const unreadCounts = useAdminLiveUnreadCounts(selectedTripId);
+  activeTaskRef.current = activeTask;
+  photoIndexRef.current = photoIndex;
 
   const loadTasks = useCallback(async (signal: AbortSignal) => {
     const response = await fetch(
@@ -69,6 +83,7 @@ export function AdminLiveQuoteWorkspace({
     enabled: Boolean(selectedTripId),
     fetcher: loadTasks,
     key: `admin:quote-tasks:${selectedTripId || "none"}`,
+    protectLocalWrites: true,
     refreshIntervalMs: 8_000,
     staleTimeMs: 5_000,
   });
@@ -81,11 +96,22 @@ export function AdminLiveQuoteWorkspace({
     () => shareableTaskPhotos.filter((photo) => selectedSharePhotoIds.has(photo.id)),
     [selectedSharePhotoIds, shareableTaskPhotos],
   );
-  const pendingTasks = tasks.filter((task) => !isQuoteTaskComplete(task));
-  const completedTasks = tasks.filter(isQuoteTaskComplete);
+  const unreadTasks = tasks
+    .filter((task) => getEffectiveUnreadReplyCount(task, markedReplyIds) > 0)
+    .sort((left, right) => (right.latest_reply_at || "").localeCompare(left.latest_reply_at || "") || right.id.localeCompare(left.id));
+  const pendingTasks = tasks.filter(
+    (task) => getEffectiveUnreadReplyCount(task, markedReplyIds) === 0 && !isQuoteTaskComplete(task),
+  );
+  const completedTasks = tasks.filter(
+    (task) => getEffectiveUnreadReplyCount(task, markedReplyIds) === 0 && isQuoteTaskComplete(task),
+  );
+  const unreadCountByTask = new Map(
+    unreadTasks.map((task) => [task.id, getEffectiveUnreadReplyCount(task, markedReplyIds)]),
+  );
   useEffect(() => {
     if (!activeTaskId || !selectedTripId) return;
     let canceled = false;
+    const controller = new AbortController();
 
     async function loadDetail() {
       setLoadingDetail(true);
@@ -93,16 +119,42 @@ export function AdminLiveQuoteWorkspace({
       try {
         const response = await fetch(
           `/api/admin/live/quote-tasks/${encodeURIComponent(activeTaskId)}?tripId=${encodeURIComponent(selectedTripId)}`,
-          { cache: "no-store" },
+          { cache: "no-store", signal: controller.signal },
         );
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || "載入失敗");
         if (!canceled) {
-          setActiveTask(data.task || null);
-          setPhotoIndex(0);
+          const task = data.task || null;
+          const loadedNewPhotoIds = new Set<string>(
+            (task?.photos || [])
+              .filter((photo: any) => photo.latest_reply?.is_new === true)
+              .map((photo: any) => photo.id),
+          );
+          if (visitTaskIdRef.current !== activeTaskId) {
+            visitTaskIdRef.current = activeTaskId;
+            visitNewPhotoIdsRef.current = new Set(loadedNewPhotoIds);
+            setNewReplyPhotoIds(new Set(loadedNewPhotoIds));
+            const firstNewIndex = (task?.photos || []).findIndex((photo: any) => loadedNewPhotoIds.has(photo.id));
+            setPhotoIndex(firstNewIndex >= 0 ? firstNewIndex : 0);
+          } else {
+            const nextNewPhotoIds = new Set([...visitNewPhotoIdsRef.current, ...loadedNewPhotoIds]);
+            visitNewPhotoIdsRef.current = nextNewPhotoIds;
+            setNewReplyPhotoIds(nextNewPhotoIds);
+            const visiblePhotoId = activeTaskRef.current?.photos?.[photoIndexRef.current]?.id;
+            const preservedIndex = visiblePhotoId
+              ? (task?.photos || []).findIndex((photo: any) => photo.id === visiblePhotoId)
+              : -1;
+            setPhotoIndex(preservedIndex >= 0
+              ? preservedIndex
+              : Math.min(photoIndexRef.current, Math.max((task?.photos || []).length - 1, 0)));
+          }
+          activeTaskRef.current = task;
+          setActiveTask(task);
         }
       } catch (error) {
-        if (!canceled) setLoadError(error instanceof Error ? error.message : "詢價任務明細載入失敗。");
+        if (!canceled && (error as { name?: string }).name !== "AbortError") {
+          setLoadError(error instanceof Error ? error.message : "詢價任務明細載入失敗。");
+        }
       } finally {
         if (!canceled) setLoadingDetail(false);
       }
@@ -111,8 +163,58 @@ export function AdminLiveQuoteWorkspace({
     loadDetail();
     return () => {
       canceled = true;
+      controller.abort();
     };
   }, [activeTaskId, detailRefreshNonce, selectedTripId]);
+
+  useEffect(() => {
+    if (!activeTask || activeTask.id !== activeTaskId || !selectedTripId) return;
+    const replyIds = (activeTask.photos || [])
+      .map((photo: any) => photo.latest_reply)
+      .filter((reply: any) => reply?.is_new === true)
+      .map((reply: any) => reply.id)
+      .filter((replyId: unknown): replyId is string => typeof replyId === "string");
+    if (!replyIds.length) return;
+    const pendingReplyIds = replyIds.filter((replyId: string) => !markRequests.current.has(replyId));
+    if (!pendingReplyIds.length) return;
+    pendingReplyIds.forEach((replyId: string) => markRequests.current.add(replyId));
+
+    void (async () => {
+      try {
+        const response = await fetch(
+          `/api/admin/live/quote-tasks/${encodeURIComponent(activeTaskId)}/viewed-replies?tripId=${encodeURIComponent(selectedTripId)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ replyIds: pendingReplyIds }),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "標記新回覆失敗。");
+        setMarkedReplyIds((current) => new Set([...current, ...pendingReplyIds]));
+        const viewedReplyIds = new Set(pendingReplyIds);
+        taskResource.setData((current = []) => current.map((task) => {
+          if (task.id !== activeTaskId) return task;
+          if (Array.isArray(task.unread_reply_ids)) {
+            const unreadReplyIds = task.unread_reply_ids.filter((replyId) => !viewedReplyIds.has(replyId));
+            return {
+              ...task,
+              unread_reply_ids: unreadReplyIds,
+              unread_reply_count: unreadReplyIds.length,
+            };
+          }
+          return {
+            ...task,
+            unread_reply_count: Math.max(0, task.unread_reply_count - viewedReplyIds.size),
+          };
+        }));
+        await unreadCounts.refresh();
+      } catch {
+        pendingReplyIds.forEach((replyId: string) => markRequests.current.delete(replyId));
+        setMessage("回覆已載入；新回覆仍會保留在未讀區。稍後可再試。");
+      }
+    })();
+  }, [activeTask, activeTaskId, selectedTripId, unreadCounts.refresh]);
 
   function selectTrip(tripId: string) {
     setSelectedTripId(tripId);
@@ -120,6 +222,9 @@ export function AdminLiveQuoteWorkspace({
     setActiveTask(null);
     setPhotoIndex(0);
     setSelectedSharePhotoIds(new Set());
+    setNewReplyPhotoIds(new Set());
+    visitTaskIdRef.current = "";
+    visitNewPhotoIdsRef.current = new Set();
     const url = new URL(window.location.href);
     url.searchParams.set("view", "live");
     url.searchParams.set("liveTripId", tripId);
@@ -132,6 +237,10 @@ export function AdminLiveQuoteWorkspace({
     setActiveTask(null);
     setPhotoIndex(0);
     setSelectedSharePhotoIds(new Set());
+    setNewReplyPhotoIds(new Set());
+    visitTaskIdRef.current = "";
+    visitNewPhotoIdsRef.current = new Set();
+    setLoadError("");
   }
 
   function closeTask() {
@@ -139,6 +248,9 @@ export function AdminLiveQuoteWorkspace({
     setActiveTask(null);
     setPhotoIndex(0);
     setSelectedSharePhotoIds(new Set());
+    setNewReplyPhotoIds(new Set());
+    visitTaskIdRef.current = "";
+    visitNewPhotoIdsRef.current = new Set();
   }
 
   const handlePurchaseTaskPublished = useCallback(() => {
@@ -246,10 +358,10 @@ export function AdminLiveQuoteWorkspace({
         <nav aria-label="即時回傳工作區" className="grid grid-cols-2 gap-2 lg:grid-cols-4">
           <Button asChild variant="outline">
             <Link href={`/admin?view=live&liveTripId=${encodeURIComponent(selectedTripId)}&liveSection=photos`}>
-              現場照片
+              現場照片<NewPill count={unreadCounts.data.photos} />
             </Link>
           </Button>
-          <Button type="button">詢價回覆</Button>
+          <Button type="button">詢價回覆<NewPill count={unreadCounts.data.quote} inverted /></Button>
           <Button asChild variant="outline">
             <Link href={`/admin?view=live&liveTripId=${encodeURIComponent(selectedTripId)}&liveSection=purchase`}>
               採買任務
@@ -279,6 +391,8 @@ export function AdminLiveQuoteWorkspace({
         <QuoteTaskList
           completedTasks={completedTasks}
           loading={taskResource.isLoading}
+          newTasks={unreadTasks}
+          unreadCountByTask={unreadCountByTask}
           pendingTasks={pendingTasks}
           tasks={tasks}
           onOpenTask={openTask}
@@ -308,6 +422,7 @@ export function AdminLiveQuoteWorkspace({
               onSharePhoto={(photo) => sharePhotos(collectShareablePhotosForPhoto(photo))}
               onToggleSharePhoto={toggleSharePhoto}
               photoIndex={photoIndex}
+              newReplyPhotoIds={newReplyPhotoIds}
               task={activeTask}
               selectedSharePhotoIds={selectedSharePhotoIds}
               shareableTaskPhotos={shareableTaskPhotos}
@@ -322,15 +437,19 @@ export function AdminLiveQuoteWorkspace({
 function QuoteTaskList({
   completedTasks,
   loading,
+  newTasks,
   onOpenTask,
   pendingTasks,
   tasks,
+  unreadCountByTask,
 }: {
   completedTasks: QuoteTaskSummary[];
   loading: boolean;
+  newTasks: QuoteTaskSummary[];
   onOpenTask: (taskId: string) => void;
   pendingTasks: QuoteTaskSummary[];
   tasks: QuoteTaskSummary[];
+  unreadCountByTask: Map<string, number>;
 }) {
   return (
     <section className="grid gap-4">
@@ -346,6 +465,15 @@ function QuoteTaskList({
         </div>
       ) : (
         <div className="grid gap-4">
+          {newTasks.length ? (
+            <QuoteTaskLane
+              highlightNew
+              title="新回傳"
+              tasks={newTasks}
+              unreadCountByTask={unreadCountByTask}
+              onOpenTask={onOpenTask}
+            />
+          ) : null}
           <QuoteTaskLane title="未回覆" tasks={pendingTasks} onOpenTask={onOpenTask} />
           {completedTasks.length ? (
             <QuoteTaskLane title="已回覆" tasks={completedTasks} onOpenTask={onOpenTask} />
@@ -357,13 +485,17 @@ function QuoteTaskList({
 }
 
 function QuoteTaskLane({
+  highlightNew = false,
   onOpenTask,
   tasks,
   title,
+  unreadCountByTask,
 }: {
+  highlightNew?: boolean;
   onOpenTask: (taskId: string) => void;
   tasks: QuoteTaskSummary[];
   title: string;
+  unreadCountByTask?: Map<string, number>;
 }) {
   if (!tasks.length) {
     return (
@@ -380,7 +512,10 @@ function QuoteTaskLane({
       <p className="text-sm font-semibold">{title}</p>
       {tasks.map((task) => (
         <button
-          className="flex items-center justify-between gap-3 rounded-2xl border bg-card px-4 py-3 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-foreground/20 hover:bg-accent/30"
+          className={cn(
+            "flex items-center justify-between gap-3 rounded-2xl border bg-card px-4 py-3 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-foreground/20 hover:bg-accent/30",
+            highlightNew ? "border-primary ring-1 ring-primary" : "",
+          )}
           key={task.id}
           onClick={() => onOpenTask(task.id)}
           type="button"
@@ -392,9 +527,14 @@ function QuoteTaskLane({
               {task.needs_review_count ? ` · ${task.needs_review_count} 確認` : ""}
             </span>
           </span>
-          <StatusBadge tone={isQuoteTaskComplete(task) ? "green" : "blue"}>
-            {task.replied_photo_count}/{task.photo_count}
-          </StatusBadge>
+          <span className="flex shrink-0 items-center gap-2">
+            {highlightNew ? (
+              <NewPill label={`${unreadCountByTask?.get(task.id) ?? task.unread_reply_count} 張新回覆`} />
+            ) : null}
+            <StatusBadge tone={isQuoteTaskComplete(task) ? "green" : "blue"}>
+              {task.replied_photo_count}/{task.photo_count}
+            </StatusBadge>
+          </span>
         </button>
       ))}
     </section>
@@ -409,6 +549,7 @@ function QuoteTaskDetail({
   onShareSelectedPhotos,
   onSharePhoto,
   onToggleSharePhoto,
+  newReplyPhotoIds,
   photoIndex,
   selectedSharePhotoIds,
   shareableTaskPhotos,
@@ -421,6 +562,7 @@ function QuoteTaskDetail({
   onShareSelectedPhotos: () => void;
   onSharePhoto: (photo: any) => void | Promise<void>;
   onToggleSharePhoto: (photoId: string) => void;
+  newReplyPhotoIds: Set<string>;
   photoIndex: number;
   selectedSharePhotoIds: Set<string>;
   shareableTaskPhotos: ShareablePhoto[];
@@ -473,6 +615,23 @@ function QuoteTaskDetail({
               <ChevronRight className="size-4" />
             </Button>
           </div>
+          {newReplyPhotoIds.size ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold">新回覆</span>
+              {photos.map((item: any, index: number) => newReplyPhotoIds.has(item.id) ? (
+                <Button
+                  aria-pressed={index === safeIndex}
+                  key={item.id}
+                  onClick={() => onPhotoIndexChange(index)}
+                  size="sm"
+                  type="button"
+                  variant={index === safeIndex ? "default" : "outline"}
+                >
+                  第 {index + 1} 張
+                </Button>
+              ) : null)}
+            </div>
+          ) : null}
 
             <article className="grid gap-3 rounded-2xl border bg-card p-3 shadow-sm" key={photo.id}>
               <div className="flex flex-wrap items-start justify-between gap-3 border-b pb-3">
@@ -481,6 +640,7 @@ function QuoteTaskDetail({
                     <StatusBadge tone={latestReply ? "green" : "amber"}>
                       第 {photo.sort_order + 1} 張
                     </StatusBadge>
+                    {newReplyPhotoIds.has(photo.id) ? <NewPill label="新回覆" /> : null}
                     {photo.needs_review ? <StatusBadge tone="amber">需確認</StatusBadge> : null}
                     {photo.reply_status === "converted_to_purchase" ? (
                       <StatusBadge tone="green">
@@ -733,6 +893,16 @@ function collectShareablePhotosForTask(task: any): ShareablePhoto[] {
 
 function getSharePhotoId(photo: any, fallback: string) {
   return String(photo?.storage_key || photo?.id || fallback);
+}
+
+function getEffectiveUnreadReplyCount(
+  task: QuoteTaskSummary,
+  markedReplyIds: Set<string>,
+) {
+  if (Array.isArray(task.unread_reply_ids)) {
+    return task.unread_reply_ids.filter((replyId) => !markedReplyIds.has(replyId)).length;
+  }
+  return Math.max(0, Number(task.unread_reply_count || 0));
 }
 
 function taskTypeLabel(taskType: string) {

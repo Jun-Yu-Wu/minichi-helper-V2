@@ -681,6 +681,9 @@ Admin behavior:
 - In live return feed, admin selects one or more trips to monitor.
 - Multiple trips can be monitored at the same time.
 - Admin sees uploaded site photos under the selected trips.
+- Unviewed batches appear first in a `新回傳` lane; opening a successfully loaded
+  batch marks the whole batch viewed. Batch flags are shared admin state, toggled
+  by a card long-press or context menu, and remain independent of viewed state.
 - Admin can share photos through the browser/mobile share flow or save them to the iPhone photo library where supported.
 
 Retention:
@@ -748,6 +751,11 @@ Display fallback rules:
 Admin live return behavior:
 
 - Admin sees quote/detail replies in live return feed.
+- Tasks with unviewed latest replies appear in a `新回傳` lane ordered by latest
+  reply time. Opening a task starts at the first new photo and marks only the
+  reply ids loaded as new; a later reply row on the same photo is new again.
+- The `新回覆` photo chips and badges stay visible for the current visit, and a
+  detail refresh keeps the admin on the same photo.
 - Detail photos can be shared or saved through the browser/mobile share flow.
 - Admins may edit task-level information and add new subtasks, but must not
   silently clear or overwrite submitted helper replies.

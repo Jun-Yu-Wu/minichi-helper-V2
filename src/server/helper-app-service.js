@@ -1155,6 +1155,7 @@ async function listStagingMergeJobs(
  * @param {{
  *   activeOnly?: boolean,
  *   authUserId?: string | null,
+ *   includeAdminReplyViews?: boolean,
  *   helperId?: string | null,
  *   taskIds?: string[] | null,
  *   tripIds?: string[] | null
@@ -1167,6 +1168,7 @@ async function listQuoteTasks(
   const {
     activeOnly = false,
     authUserId = null,
+    includeAdminReplyViews = false,
     helperId = null,
     taskIds = null,
     tripIds = null,
@@ -1198,6 +1200,12 @@ async function listQuoteTasks(
     conditions.push("t.status = 'active'");
   }
   const where = conditions.length ? `where ${conditions.join(" and ")}` : "";
+  const adminReplyViewJoin = includeAdminReplyViews
+    ? "left join helper_app.quote_reply_admin_views qrav on qrav.reply_id = qpr.id"
+    : "";
+  const adminReplyViewField = includeAdminReplyViews
+    ? ", 'is_new', qrav.reply_id is null"
+    : "";
   const result = await database.query(
     `select qt.id, qt.trip_id, qt.helper_id, qt.task_type, qt.product_name,
             qt.instruction, qt.status, qt.created_at, qt.updated_at,
@@ -1238,10 +1246,12 @@ async function listQuoteTasks(
                 'detail_photos', qpr.detail_photos,
                 'created_at', qpr.created_at,
                 'updated_at', qpr.updated_at
+                ${adminReplyViewField}
               ) as latest_reply
        from helper_app.quote_photo_replies qpr
+       ${adminReplyViewJoin}
        where qpr.quote_task_photo_id = qtp.id
-       order by qpr.updated_at desc
+       order by qpr.updated_at desc, qpr.id desc
        limit 1
      ) reply on true
      ${where}
@@ -1295,25 +1305,186 @@ async function listAdminQuoteTaskSummaries(
               where qtp.reply_status in ('replied', 'converted_to_purchase')
             )::int as replied_photo_count,
             count(qtp.id) filter (where qtp.needs_review = true)::int as needs_review_count,
-            count(qtp.id) filter (where qtp.reply_status = 'converted_to_purchase')::int as converted_photo_count
+            count(qtp.id) filter (where qtp.reply_status = 'converted_to_purchase')::int as converted_photo_count,
+            coalesce(reply_stats.unread_reply_count, 0)::int as unread_reply_count,
+            reply_stats.latest_reply_at,
+            coalesce(reply_stats.unread_reply_ids, '{}'::uuid[]) as unread_reply_ids
      from helper_app.quote_tasks qt
      join helper_app.trips t on t.id = qt.trip_id
      join helper_app.helper_profiles hp on hp.id = qt.helper_id
      left join helper_app.quote_task_photos qtp on qtp.quote_task_id = qt.id
+     left join lateral (
+       select count(*) filter (
+                where latest.id is not null and qrav.reply_id is null
+              )::int as unread_reply_count,
+              to_char(max(latest.updated_at) at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') as latest_reply_at,
+              array_agg(latest.id order by latest.updated_at desc, latest.id desc)
+                filter (where latest.id is not null and qrav.reply_id is null) as unread_reply_ids
+       from helper_app.quote_task_photos reply_photo
+       left join lateral (
+         select qpr.id, qpr.updated_at
+         from helper_app.quote_photo_replies qpr
+         where qpr.quote_task_photo_id = reply_photo.id
+         order by qpr.updated_at desc, qpr.id desc
+         limit 1
+       ) latest on true
+       left join helper_app.quote_reply_admin_views qrav on qrav.reply_id = latest.id
+       where reply_photo.quote_task_id = qt.id
+     ) reply_stats on true
      where qt.trip_id = $1
-     group by qt.id, t.id, hp.id
+     group by qt.id, t.id, hp.id,
+              reply_stats.unread_reply_count,
+              reply_stats.latest_reply_at,
+              reply_stats.unread_reply_ids
      order by qt.created_at desc`,
     [requiredText(tripId, "tripId")],
   );
   return result.rows;
 }
 
+async function getAdminLiveUnreadCounts(database, { tripId }) {
+  const result = await database.query(
+    `select
+       (select count(*)::int
+        from helper_app.site_photo_batches b
+        left join helper_app.site_photo_batch_admin_states state on state.batch_id = b.id
+        where b.trip_id = $1 and state.viewed_at is null) as photos,
+       (select count(distinct qt.id)::int
+        from helper_app.quote_tasks qt
+        join helper_app.quote_task_photos qtp on qtp.quote_task_id = qt.id
+        join lateral (
+          select qpr.id
+          from helper_app.quote_photo_replies qpr
+          where qpr.quote_task_photo_id = qtp.id
+          order by qpr.updated_at desc, qpr.id desc
+          limit 1
+        ) latest on true
+        where qt.trip_id = $1
+          and not exists (
+            select 1
+            from helper_app.quote_reply_admin_views state
+            where state.reply_id = latest.id
+          )) as quote`,
+    [requiredUuid(tripId, "tripId")],
+  );
+  return result.rows[0] || { photos: 0, quote: 0 };
+}
+
+async function markAdminSitePhotoBatchViewed(database, { actorUserId, batchId, tripId }) {
+  const result = await database.query(
+    `insert into helper_app.site_photo_batch_admin_states as current_state
+       (batch_id, viewed_at, viewed_by, updated_at)
+     select b.id, now(), $3, now()
+     from helper_app.site_photo_batches b
+     where b.id = $1 and b.trip_id = $2
+     on conflict (batch_id) do update
+     set viewed_at = coalesce(current_state.viewed_at, excluded.viewed_at),
+         viewed_by = case
+           when current_state.viewed_at is null then excluded.viewed_by
+           else current_state.viewed_by
+         end,
+         updated_at = case
+           when current_state.viewed_at is null then now()
+           else current_state.updated_at
+         end
+     returning batch_id, viewed_at,
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as admin_state_updated_at`,
+    [
+      requiredUuid(batchId, "batchId"),
+      requiredUuid(tripId, "tripId"),
+      requiredText(actorUserId, "actorUserId"),
+    ],
+  );
+  if (!result.rows[0]) {
+    throw new HelperAppServiceError("batch_not_found", "Site photo batch was not found for this trip.");
+  }
+  return result.rows[0];
+}
+
+async function setAdminSitePhotoBatchFlag(database, { actorUserId, batchId, flagged, tripId }) {
+  if (typeof flagged !== "boolean") {
+    throw new HelperAppServiceError("invalid_input", "flagged must be a boolean.");
+  }
+  const result = await database.query(
+    `insert into helper_app.site_photo_batch_admin_states
+       (batch_id, flagged_at, flagged_by, updated_at)
+     select b.id,
+            case when $3::boolean then now() else null end,
+            case when $3::boolean then $4::uuid else null end,
+            now()
+     from helper_app.site_photo_batches b
+     where b.id = $1 and b.trip_id = $2
+     on conflict (batch_id) do update
+     set flagged_at = excluded.flagged_at,
+         flagged_by = excluded.flagged_by,
+         updated_at = now()
+     returning batch_id, flagged_at is not null as is_flagged,
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as admin_state_updated_at`,
+    [
+      requiredUuid(batchId, "batchId"),
+      requiredUuid(tripId, "tripId"),
+      flagged,
+      requiredText(actorUserId, "actorUserId"),
+    ],
+  );
+  if (!result.rows[0]) {
+    throw new HelperAppServiceError("batch_not_found", "Site photo batch was not found for this trip.");
+  }
+  return result.rows[0];
+}
+
+async function markAdminQuoteRepliesViewed(database, { actorUserId, replyIds, taskId, tripId }) {
+  if (!Array.isArray(replyIds) || replyIds.length === 0) {
+    throw new HelperAppServiceError("invalid_input", "At least one reply id is required.");
+  }
+  const normalizedReplyIds = [...new Set(replyIds.map((replyId) => requiredUuid(replyId, "replyId")))];
+  const normalizedTaskId = requiredUuid(taskId, "taskId");
+  const normalizedTripId = requiredUuid(tripId, "tripId");
+  const normalizedActorUserId = requiredText(actorUserId, "actorUserId");
+  const result = await database.query(
+    `with scoped_task as (
+       select id
+       from helper_app.quote_tasks
+       where id = $1 and trip_id = $2
+     ), valid_replies as materialized (
+       select qpr.id
+       from helper_app.quote_photo_replies qpr
+       join helper_app.quote_task_photos qtp
+         on qtp.id = qpr.quote_task_photo_id
+        and qtp.quote_task_id = qpr.quote_task_id
+        and qtp.trip_id = qpr.trip_id
+       join scoped_task qt on qt.id = qtp.quote_task_id
+       where qpr.id = any($3::uuid[])
+         and qpr.trip_id = $2
+     ), inserted as (
+       insert into helper_app.quote_reply_admin_views (reply_id, viewed_at, viewed_by)
+       select id, now(), $4
+       from valid_replies
+       where (select count(*) from valid_replies) = cardinality($3::uuid[])
+       on conflict (reply_id) do nothing
+       returning reply_id
+     )
+     select exists (select 1 from scoped_task) as task_exists,
+            (select count(*)::int from valid_replies) as valid_reply_count,
+            (select count(*)::int from inserted) as inserted_reply_count`,
+    [normalizedTaskId, normalizedTripId, normalizedReplyIds, normalizedActorUserId],
+  );
+  const row = result.rows[0] || {};
+  if (!row.task_exists) {
+    throw new HelperAppServiceError("quote_task_not_found", "Quote task was not found for this trip.");
+  }
+  if (Number(row.valid_reply_count) !== normalizedReplyIds.length) {
+    throw new HelperAppServiceError("invalid_input", "Reply ids must belong to this task and trip.");
+  }
+  return { reply_ids: normalizedReplyIds, viewed_reply_count: normalizedReplyIds.length };
+}
+
 /**
- * @param {{batchId?: string|null, helperId?: string|null, includePhotos?: boolean, tripIds?: string[]|null}} options
+ * @param {{batchId?: string|null, helperId?: string|null, includeAdminState?: boolean, includePhotos?: boolean, tripIds?: string[]|null}} options
  */
 async function listSitePhotoBatches(
   database,
-  { batchId, helperId, includePhotos = true, tripIds } = {},
+  { batchId, helperId, includeAdminState = false, includePhotos = true, tripIds } = {},
 ) {
   if (tripIds && tripIds.length === 0) return [];
   const conditions = [];
@@ -1351,6 +1522,15 @@ async function listSitePhotoBatches(
               '[]'::jsonb
             )`
     : `'[]'::jsonb`;
+  const adminStateJoin = includeAdminState
+    ? "left join helper_app.site_photo_batch_admin_states admin_state on admin_state.batch_id = b.id"
+    : "";
+  const adminStateFields = includeAdminState
+    ? `,
+            bool_or(admin_state.viewed_at is null) as is_unread,
+            bool_or(admin_state.flagged_at is not null) as is_flagged,
+            to_char(max(admin_state.updated_at) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as admin_state_updated_at`
+    : "";
   const result = await database.query(
     `select b.id, b.trip_id, b.helper_id, b.submission_id, b.note, b.status,
             b.created_at, b.updated_at,
@@ -1362,10 +1542,12 @@ async function listSitePhotoBatches(
               order by b.created_at asc, b.id asc
             ))::int as batch_number,
             ${photoExpression} as photos
+            ${adminStateFields}
      from helper_app.site_photo_batches b
      join helper_app.trips t on t.id = b.trip_id
      join helper_app.helper_profiles hp on hp.id = b.helper_id
      left join helper_app.site_photos p on p.batch_id = b.id
+     ${adminStateJoin}
      ${where}
      group by b.id, t.id, hp.id
      order by b.created_at desc`,
@@ -7900,6 +8082,14 @@ function requiredText(value, fieldName) {
   return text;
 }
 
+function requiredUuid(value, fieldName) {
+  const text = requiredText(value, fieldName);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text)) {
+    throw new HelperAppServiceError("invalid_input", `${fieldName} must be a UUID.`);
+  }
+  return text;
+}
+
 function optionalText(value) {
   const text = String(value || "").trim();
   return text || null;
@@ -8004,6 +8194,10 @@ module.exports = {
   groupPurchaseTasksForHelper,
   isHelperAppServiceError,
   normalizeHelperInput,
+  getAdminLiveUnreadCounts,
+  markAdminSitePhotoBatchViewed,
+  markAdminQuoteRepliesViewed,
+  setAdminSitePhotoBatchFlag,
   listPurchaseTasks,
   listHelperPurchaseBatches,
   listPurchaseProductSuggestions,

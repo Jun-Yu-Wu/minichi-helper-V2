@@ -23,6 +23,7 @@ export async function GET(
 
   const { taskId } = await params;
   const tasks = await service.listQuoteTasks(database.getDatabasePool(), {
+    includeAdminReplyViews: true,
     taskIds: [taskId],
     tripIds: [tripId],
   });

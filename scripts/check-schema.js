@@ -13,6 +13,7 @@ async function main() {
     const expectedTables = [
       "helper_profiles",
       "media_objects",
+      "quote_reply_admin_views",
       "purchase_task_photos",
       "purchase_task_results",
       "purchase_batches",
@@ -30,6 +31,7 @@ async function main() {
       "settlement_payments",
       "settlements",
       "site_photo_batches",
+      "site_photo_batch_admin_states",
       "site_photos",
       "staging_order_previews",
       "staging_order_preview_items",

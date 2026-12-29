@@ -787,7 +787,9 @@ test("admin quote task list uses one lightweight selected-trip summary query", a
   assert.deepEqual(queries[0].params, ["trip-1"]);
   assert.match(queries[0].sql, /count\(qtp\.id\)::int as photo_count/);
   assert.match(queries[0].sql, /needs_review_count/);
-  assert.doesNotMatch(queries[0].sql, /storage_key|quote_photo_replies|jsonb_agg/);
+  assert.match(queries[0].sql, /unread_reply_count/);
+  assert.match(queries[0].sql, /latest_reply_at/);
+  assert.doesNotMatch(queries[0].sql, /storage_key|detail_photos|jsonb_agg/);
 });
 
 test("helper quote task list uses one lightweight active-trip summary query", async () => {

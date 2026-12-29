@@ -14,6 +14,7 @@ type UseStaleResourceOptions<T> = {
   fetcher: ResourceFetcher<T>;
   initialData?: T;
   key: string;
+  protectLocalWrites?: boolean;
   refreshIntervalMs?: number;
   staleTimeMs?: number;
 };
@@ -29,10 +30,12 @@ type UseStaleResourceResult<T> = {
 
 const resourceCache = new Map<string, CacheEntry<unknown>>();
 const inFlightRequests = new Map<string, Promise<unknown>>();
+const localWriteVersions = new Map<string, number>();
 
 export function clearClientResourceCache() {
   resourceCache.clear();
   inFlightRequests.clear();
+  localWriteVersions.clear();
 }
 
 function getCached<T>(key: string) {
@@ -47,9 +50,13 @@ async function fetchResource<T>(key: string, fetcher: ResourceFetcher<T>) {
   const existing = inFlightRequests.get(key) as Promise<T> | undefined;
   if (existing) return existing;
 
+  const requestWriteVersion = localWriteVersions.get(key) || 0;
   const controller = new AbortController();
   const request = fetcher(controller.signal)
     .then((data) => {
+      if ((localWriteVersions.get(key) || 0) !== requestWriteVersion) {
+        return getCached<T>(key)?.data ?? data;
+      }
       setCached(key, data);
       return data;
     })
@@ -65,6 +72,7 @@ export function useStaleResource<T>({
   fetcher,
   initialData,
   key,
+  protectLocalWrites = false,
   refreshIntervalMs = 0,
   staleTimeMs = 5_000,
 }: UseStaleResourceOptions<T>): UseStaleResourceResult<T> {
@@ -156,6 +164,21 @@ export function useStaleResource<T>({
 
   const setData = useCallback(
     (updater: T | ((current: T | undefined) => T)) => {
+      if (protectLocalWrites) {
+        const current = getCached<T>(key)?.data;
+        const next = typeof updater === "function"
+          ? (updater as (current: T | undefined) => T)(current)
+          : updater;
+        localWriteVersions.set(key, (localWriteVersions.get(key) || 0) + 1);
+        setCached(key, next);
+        setState((state) => ({
+          ...state,
+          data: next,
+          error: "",
+          key,
+        }));
+        return;
+      }
       setState((current) => {
         const next = typeof updater === "function"
           ? (updater as (current: T | undefined) => T)(current.data)
@@ -169,7 +192,7 @@ export function useStaleResource<T>({
         };
       });
     },
-    [key],
+    [key, protectLocalWrites],
   );
 
   const cachedForKey = getCached<T>(key);
